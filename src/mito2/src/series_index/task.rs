@@ -718,16 +718,26 @@ impl SeriesIndexTask {
             // A refill can outlive the last attempt while waiting for a node permit.
             return (trigger != MaintenanceTrigger::Refill).then(HashSet::new);
         };
-        let same = self.attempts[&active[0]]
-            .origin
-            .ptr_eq(&Arc::downgrade(region));
+        let Some(oldest) = active
+            .first()
+            .and_then(|attempt_id| self.attempts.get(attempt_id))
+        else {
+            // Both lists are updated together. Waiting for the next event is safe, while
+            // panicking would stop series-index maintenance for the whole worker.
+            warn!("Active series-index attempt is missing for region {id}");
+            return None;
+        };
+        let same = oldest.origin.ptr_eq(&Arc::downgrade(region));
         let mut blocked = trigger == MaintenanceTrigger::Manual
             || self.pending_manual.contains_key(&id)
             || active.len() >= self.max_remote_merges;
         let mut reserved = HashSet::new();
         let mut replaceable = true;
         for attempt_id in active {
-            let record = self.attempts.get_mut(attempt_id).expect("active attempt");
+            let Some(record) = self.attempts.get_mut(attempt_id) else {
+                warn!("Active series-index attempt is missing for region {id}");
+                return None;
+            };
             if trigger != MaintenanceTrigger::Refill {
                 record.woken_during = record.woken_during.max(Some(trigger));
             }
@@ -2772,13 +2782,18 @@ mod tests {
         let region = engine.get_region(id).unwrap();
         let mut held = Vec::new();
         let mut reserved = HashSet::new();
+        // The cap is read from the process environment when the worker task starts, so this
+        // test cannot inject it. Assert the default instead of silently narrowing the
+        // scenario when the variable is set.
         let limit = remote_merges_per_region(
             std::env::var("GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION")
                 .ok()
                 .as_deref(),
         );
-        // The node-wide dispatch semaphore has 32 slots in this test.
-        let limit = limit.min(32);
+        assert_eq!(
+            8, limit,
+            "unset GREPTIMEDB_SERIES_INDEX_MAX_REMOTE_MERGES_PER_REGION to cover parallel dispatch"
+        );
         let total = (limit + 1) * MERGE_FAN_IN;
         for group in 0..=(limit as i64) {
             for row in 0..4 {
@@ -2817,10 +2832,6 @@ mod tests {
         drop(version);
         // A failed attempt must not release its siblings' files. Another
         // publication wakes the worker even without new flushes.
-        if held.len() < 2 {
-            engine.stop().await.unwrap();
-            return;
-        }
         let (failed, reject) = held.pop().unwrap();
         reject.send(false).unwrap();
         let (_, publish) = held.pop().unwrap();
